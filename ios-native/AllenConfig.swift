@@ -2,8 +2,8 @@ import Foundation
 
 /// Shared config compiled into BOTH `AllenLive` (main app) and `AllenBroadcastExtension`.
 enum AllenConfig {
-    /// Your published Allen Live HTTPS URL (do NOT add a trailing slash).
-    static let serverBaseURL = "https://ais-pre-5dcvlctsoqnh5nwyapwjx6-1006972684222.asia-east1.run.app"
+    /// Publicly reachable Allen Live HTTPS URL (do NOT add a trailing slash).
+    static let serverBaseURL = "https://vaniflow.ai.studio"
 
     /// Replaced automatically during GitHub Actions cloud build (or set manually in Xcode).
     /// Must be at least 12 characters. Both main app and broadcast extension share this compiled value,
@@ -24,6 +24,10 @@ enum AllenConfig {
             }
         }
         return "\(Bundle.main.bundleIdentifier ?? "com.allenlive.app").AllenBroadcastExtension"
+    }
+
+    static var webAppURL: URL {
+        URL(string: "\(serverBaseURL)/?nativeIos=1")!
     }
 
     static var wsLiveURL: URL {

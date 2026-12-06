@@ -6,6 +6,8 @@ import {
   MessageSquareText,
   Mic,
   MicOff,
+  Monitor,
+  MonitorOff,
   Paperclip,
   Phone,
   PhoneOff,
@@ -47,6 +49,11 @@ export default function App() {
     toggleCamera,
     switchCameraFacing,
     toggleCameraZoomMode,
+    screenOn,
+    screenStream,
+    screenPolicyNotice,
+    clearScreenPolicyNotice,
+    toggleScreenShare,
     sharedSnapshotUrl,
     shareSnapshotBlob,
     clearSharedSnapshot,
@@ -127,6 +134,7 @@ export default function App() {
     if (!file) return;
 
     setUploadError(null);
+    clearScreenPolicyNotice();
     try {
       const attachment = await fileToChatAttachment(file);
       if (attachment.kind === "image") {
@@ -151,7 +159,7 @@ export default function App() {
     setPendingAttachment(null);
   };
 
-  const hasPhotoFeed = Boolean(sharedSnapshotUrl);
+  const hasScreenFeed = screenOn || Boolean(sharedSnapshotUrl);
 
   return (
     <div className="min-h-[100dvh] bg-[#080c15] text-slate-100 flex flex-col overflow-x-hidden">
@@ -254,6 +262,32 @@ export default function App() {
           </div>
         )}
 
+        {screenPolicyNotice && (
+          <div
+            role="status"
+            className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 rounded-xl border border-amber-500/35 bg-amber-950/35 text-xs text-amber-100"
+          >
+            <span className="flex-1 min-w-[200px]">{screenPolicyNotice}</span>
+            <div className="flex items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                className="px-2.5 py-1 rounded-lg bg-amber-500/20 border border-amber-400/40 text-xs font-medium text-amber-100 hover:bg-amber-500/30 transition-colors whitespace-nowrap"
+              >
+                Upload Photo / PDF / Video
+              </button>
+              <button
+                type="button"
+                onClick={clearScreenPolicyNotice}
+                aria-label="Dismiss screen share notice"
+                className="p-1 text-amber-200 hover:text-white transition-colors"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Character Stage */}
         <section
           aria-label="Allen live stage"
@@ -267,12 +301,12 @@ export default function App() {
           <div className="relative z-10 flex items-start justify-between px-4 sm:px-5 pt-3.5 sm:pt-4 gap-2">
             <div className="flex flex-col">
               <span className="text-sm font-medium text-slate-100">Allen</span>
-              {(cameraOn || hasPhotoFeed) && (
+              {(cameraOn || hasScreenFeed) && (
                 <span className="text-xs text-blue-200/80 mt-0.5">
-                  {cameraOn && hasPhotoFeed
-                    ? "Watching Camera + Photo"
-                    : hasPhotoFeed
-                      ? "Watching Photo"
+                  {cameraOn && hasScreenFeed
+                    ? "Watching Camera + Screen"
+                    : hasScreenFeed
+                      ? "Watching Screen"
                       : cameraFacing === "environment"
                         ? "Watching Back Camera"
                         : "Watching Front Camera"}
@@ -285,9 +319,15 @@ export default function App() {
                 {stageStatusText}
               </span>
 
-              {(sharedSnapshotUrl || cameraStream) && (
+              {(screenStream || sharedSnapshotUrl || cameraStream) && (
                 <div className="flex flex-col sm:flex-row items-end gap-2">
-                  {sharedSnapshotUrl && (
+                  <VideoPreview
+                    stream={screenStream}
+                    label="Screen Live"
+                    shape="vertical"
+                    onStop={toggleScreenShare}
+                  />
+                  {!screenStream && sharedSnapshotUrl && (
                     <div className="relative overflow-hidden rounded-xl border border-white/15 bg-slate-950/90 shadow-lg w-24 sm:w-28 aspect-[9/16]">
                       <img
                         src={sharedSnapshotUrl}
@@ -297,7 +337,7 @@ export default function App() {
                       />
                       <div className="absolute inset-x-0 bottom-0 flex items-center justify-between px-2 py-1.5 bg-gradient-to-t from-black/85 via-black/45 to-transparent">
                         <span className="text-[10px] font-medium text-slate-100 whitespace-nowrap">
-                          Photo
+                          Screen/Photo
                         </span>
                         <button
                           type="button"
@@ -332,7 +372,7 @@ export default function App() {
               speechLevel={speechLevel}
               isSpeaking={isAllenSpeaking}
               cameraOn={cameraOn}
-              screenOn={hasPhotoFeed}
+              screenOn={hasScreenFeed}
             />
           </div>
 
@@ -415,6 +455,33 @@ export default function App() {
                   }`}
                 >
                   <SwitchCamera className="w-4 h-4" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void toggleScreenShare()}
+                  aria-label={
+                    screenOn ? "Stop screen share" : "Start live screen share"
+                  }
+                  title={
+                    screenOn
+                      ? "Screen Share On"
+                      : "Share Screen (works with Camera)"
+                  }
+                  className={`inline-flex items-center gap-2 h-10 sm:h-11 px-3 sm:px-3.5 rounded-xl border text-xs font-medium transition-colors whitespace-nowrap ${
+                    screenOn
+                      ? "bg-blue-600 border-blue-400/60 text-white"
+                      : "bg-slate-900/75 border-white/15 text-slate-300 hover:bg-slate-800/90 hover:text-white"
+                  }`}
+                >
+                  {screenOn ? (
+                    <Monitor className="w-4 h-4" />
+                  ) : (
+                    <MonitorOff className="w-4 h-4" />
+                  )}
+                  <span className="hidden sm:inline">
+                    {screenOn ? "Sharing Screen" : "Share Screen"}
+                  </span>
                 </button>
 
                 <input

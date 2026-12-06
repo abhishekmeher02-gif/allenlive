@@ -47,10 +47,7 @@ jobs:
 
           text = text.replace("REPLACE_WITH_YOUR_OWN_SECRET_KEY", relay_key)
           if server_url:
-              text = text.replace(
-                  "https://ais-pre-5dcvlctsoqnh5nwyapwjx6-1006972684222.asia-east1.run.app",
-                  server_url,
-              )
+              text = text.replace("https://vaniflow.ai.studio", server_url)
 
           cfg_path.write_text(text, encoding="utf-8")
           print("Configured AllenConfig.swift for CI build.")

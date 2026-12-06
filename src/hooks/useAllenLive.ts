@@ -20,6 +20,38 @@ import {
   VoiceName,
 } from "../types/allen";
 
+interface NativeIosBridge {
+  postMessage: (payload: Record<string, unknown>) => void;
+}
+
+declare global {
+  interface Window {
+    webkit?: {
+      messageHandlers?: {
+        allenNative?: NativeIosBridge;
+      };
+    };
+    __allenNativeEvent?: (msg: {
+      type?: string;
+      status?: SessionStatus;
+      level?: number;
+      speaking?: boolean;
+      micOn?: boolean;
+      text?: string;
+      message?: string;
+      reason?: string;
+      name?: string;
+      args?: Record<string, unknown>;
+      active?: boolean;
+    }) => void;
+  }
+}
+
+function getNativeIosBridge(): NativeIosBridge | null {
+  if (typeof window === "undefined") return null;
+  return window.webkit?.messageHandlers?.allenNative ?? null;
+}
+
 const ALLOWED_EXPRESSIONS = new Set<AllenExpression>([
   "neutral",
   "happy",
@@ -106,9 +138,12 @@ export function useAllenLive() {
   const [cameraOn, setCameraOn] = useState(false);
   const [cameraFacing, setCameraFacing] = useState<"user" | "environment">("user");
   const [cameraZoomMode, setCameraZoomMode] = useState<"0.5x" | "1x">("0.5x");
+  const [screenOn, setScreenOn] = useState(false);
+  const [screenPolicyNotice, setScreenPolicyNotice] = useState<string | null>(null);
   const [sharedSnapshotUrl, setSharedSnapshotUrl] = useState<string | null>(null);
 
   const [cameraStream, setCameraStream] = useState<MediaStream | null>(null);
+  const [screenStream, setScreenStream] = useState<MediaStream | null>(null);
 
   const [expression, setExpression] = useState<AllenExpression>("neutral");
   const [gesture, setGesture] = useState<AllenGesture>("none");
@@ -146,10 +181,13 @@ export function useAllenLive() {
   const isAllenSpeakingRef = useRef(false);
 
   const cameraStreamRef = useRef<MediaStream | null>(null);
+  const screenStreamRef = useRef<MediaStream | null>(null);
   const cameraOnRef = useRef(false);
   const cameraFacingRef = useRef<"user" | "environment">("user");
   const cameraZoomModeRef = useRef<"0.5x" | "1x">("0.5x");
+  const screenOnRef = useRef(false);
   const hiddenCamVideoRef = useRef<HTMLVideoElement | null>(null);
+  const hiddenScreenVideoRef = useRef<HTMLVideoElement | null>(null);
   const snapshotImageRef = useRef<HTMLImageElement | null>(null);
   const frameCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const motionCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -187,6 +225,10 @@ export function useAllenLive() {
 
   useEffect(() => {
     speakerMutedRef.current = speakerMuted;
+    const bridge = getNativeIosBridge();
+    if (bridge) {
+      bridge.postMessage({ action: "set_speaker_muted", muted: speakerMuted });
+    }
     if (outputGainRef.current && outputAudioCtxRef.current) {
       outputGainRef.current.gain.setTargetAtTime(
         speakerMuted ? 0 : 1,
@@ -199,6 +241,10 @@ export function useAllenLive() {
   useEffect(() => {
     cameraOnRef.current = cameraOn;
   }, [cameraOn]);
+
+  useEffect(() => {
+    screenOnRef.current = screenOn;
+  }, [screenOn]);
 
   const stopOutputPlayback = useCallback(() => {
     for (const src of activeSourcesRef.current) {
@@ -724,6 +770,19 @@ export function useAllenLive() {
     }
   }, [startCamera]);
 
+  const stopScreenShare = useCallback(() => {
+    if (screenStreamRef.current) {
+      screenStreamRef.current.getTracks().forEach((t) => t.stop());
+      screenStreamRef.current = null;
+    }
+    if (hiddenScreenVideoRef.current) {
+      hiddenScreenVideoRef.current.srcObject = null;
+    }
+    setScreenStream(null);
+    setScreenOn(false);
+    screenOnRef.current = false;
+  }, []);
+
   const clearSharedSnapshot = useCallback(() => {
     if (sharedSnapshotUrl) {
       URL.revokeObjectURL(sharedSnapshotUrl);
@@ -749,14 +808,80 @@ export function useAllenLive() {
     [sharedSnapshotUrl]
   );
 
-  // Unified 1 FPS vision compositor (Camera + uploaded Photo simultaneously)
+  const startScreenShare = useCallback(async () => {
+    setScreenPolicyNotice(null);
+    const nativeBridge = getNativeIosBridge();
+    if (nativeBridge) {
+      nativeBridge.postMessage({ action: "start_screen_share" });
+      return true;
+    }
+    if (screenStreamRef.current) {
+      setScreenOn(true);
+      screenOnRef.current = true;
+      return true;
+    }
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      setScreenPolicyNotice(
+        "Live screen sharing isn't supported in this mobile/embedded browser. Upload a screenshot with the Paperclip button so Allen can see your screen."
+      );
+      return false;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: false,
+      });
+
+      screenStreamRef.current = stream;
+      if (!hiddenScreenVideoRef.current) {
+        hiddenScreenVideoRef.current = attachDomHiddenVideo();
+      }
+      hiddenScreenVideoRef.current.srcObject = stream;
+      await hiddenScreenVideoRef.current.play().catch(() => {});
+
+      const [track] = stream.getVideoTracks();
+      if (track) {
+        track.onended = () => {
+          stopScreenShare();
+        };
+      }
+
+      clearSharedSnapshot();
+      setScreenStream(stream);
+      setScreenOn(true);
+      screenOnRef.current = true;
+      return true;
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : "";
+      const errName = err instanceof DOMException ? err.name : "";
+      const lower = rawMsg.toLowerCase();
+
+      if (
+        lower.includes("permissions policy") ||
+        lower.includes("disallowed") ||
+        errName === "NotAllowedError"
+      ) {
+        setScreenPolicyNotice(
+          "Live screen sharing is blocked inside this embedded preview frame. Open the standalone app tab (ais-dev / Shared App URL) for live screen share, or upload a screenshot right here."
+        );
+      } else if (errName !== "AbortError" && !lower.includes("cancel")) {
+        setErrorMessage(rawMsg || "Could not start screen sharing.");
+      }
+
+      setScreenOn(false);
+      screenOnRef.current = false;
+      return false;
+    }
+  }, [clearSharedSnapshot, stopScreenShare]);
+
+  // Unified 1 FPS vision compositor (Camera + Screen Share + uploaded Photo simultaneously)
   useEffect(() => {
     if (videoIntervalRef.current !== null) {
       window.clearInterval(videoIntervalRef.current);
       videoIntervalRef.current = null;
     }
 
-    if (!cameraOn && !sharedSnapshotUrl) return;
+    if (!cameraOn && !screenOn && !sharedSnapshotUrl) return;
 
     if (!frameCanvasRef.current) {
       frameCanvasRef.current = document.createElement("canvas");
@@ -769,15 +894,21 @@ export function useAllenLive() {
     }
 
     const sendFrameTick = () => {
+      const nativeBridge = getNativeIosBridge();
       const ws = wsRef.current;
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      if (!nativeBridge && (!ws || ws.readyState !== WebSocket.OPEN)) return;
       if (statusRef.current !== "ready") return;
 
       const camActive =
         cameraOnRef.current &&
         hiddenCamVideoRef.current &&
         hiddenCamVideoRef.current.readyState >= 2;
-      const scrActive = snapshotImageRef.current !== null;
+      const scrVideoActive =
+        screenOnRef.current &&
+        hiddenScreenVideoRef.current &&
+        hiddenScreenVideoRef.current.readyState >= 2;
+      const snapActive = !scrVideoActive && snapshotImageRef.current !== null;
+      const scrActive = scrVideoActive || snapActive;
 
       if (!camActive && !scrActive) return;
 
@@ -785,7 +916,9 @@ export function useAllenLive() {
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
 
-      const screenSource: CanvasImageSource | null = snapshotImageRef.current;
+      const screenSource: CanvasImageSource | null = scrVideoActive
+        ? hiddenScreenVideoRef.current
+        : snapshotImageRef.current;
 
       const drawMediaFit = (
         media: CanvasImageSource,
@@ -892,13 +1025,24 @@ export function useAllenLive() {
       const base64 = dataUrl.split(",")[1];
       if (!base64) return;
 
-      ws.send(
-        JSON.stringify({
-          type: "video",
+      const frameSource =
+        camActive && scrActive ? "both" : scrActive ? "screen" : "camera";
+
+      if (nativeBridge) {
+        nativeBridge.postMessage({
+          action: "video_frame",
           data: base64,
-          source: camActive && scrActive ? "both" : scrActive ? "screen" : "camera",
-        })
-      );
+          source: frameSource,
+        });
+      } else if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(
+          JSON.stringify({
+            type: "video",
+            data: base64,
+            source: frameSource,
+          })
+        );
+      }
 
       // Visual motion/teasing detection on camera when Allen is idle
       if (camActive && hiddenCamVideoRef.current) {
@@ -931,12 +1075,21 @@ export function useAllenLive() {
               now - lastVisualCueTimeRef.current > 12000
             ) {
               lastVisualCueTimeRef.current = now;
-              ws.send(
-                JSON.stringify({
-                  type: "visual_cue",
-                  text: "[Live camera notice: User just made a noticeable gesture, face, or movement on camera. Look at the latest camera frame—if they are teasing you, waving, or showing something, react right away like a close friend!]",
-                })
-              );
+              const cueText =
+                "[Live camera notice: User just made a noticeable gesture, face, or movement on camera. Look at the latest camera frame—if they are teasing you, waving, or showing something, react right away like a close friend!]";
+              if (nativeBridge) {
+                nativeBridge.postMessage({
+                  action: "visual_cue",
+                  text: cueText,
+                });
+              } else if (ws && ws.readyState === WebSocket.OPEN) {
+                ws.send(
+                  JSON.stringify({
+                    type: "visual_cue",
+                    text: cueText,
+                  })
+                );
+              }
             }
           }
           prevMotionFrameRef.current = new Uint8ClampedArray(pixels);
@@ -952,9 +1105,27 @@ export function useAllenLive() {
         videoIntervalRef.current = null;
       }
     };
-  }, [cameraOn, sharedSnapshotUrl]);
+  }, [cameraOn, screenOn, sharedSnapshotUrl]);
 
   const disconnect = useCallback(() => {
+    const nativeBridge = getNativeIosBridge();
+    if (nativeBridge) {
+      nativeBridge.postMessage({ action: "stop" });
+      setMicOn(false);
+      micOnRef.current = false;
+      setMicLevel(0);
+      isAllenSpeakingRef.current = false;
+      setIsAllenSpeaking(false);
+      setSpeechLevel(0);
+      statusRef.current = "disconnected";
+      setStatus("disconnected");
+      setLiveUserSubtitle("");
+      setLiveAllenSubtitle("");
+      setExpression("neutral");
+      setGesture("none");
+      return;
+    }
+
     if (wsRef.current) {
       try {
         if (wsRef.current.readyState === WebSocket.OPEN) {
@@ -988,6 +1159,38 @@ export function useAllenLive() {
       setErrorMessage(null);
       statusRef.current = "connecting";
       setStatus("connecting");
+
+      const nativeBridge = getNativeIosBridge();
+      if (nativeBridge) {
+        const recentHistory = transcriptsRef.current.slice(-10).map((t) => ({
+          speaker: t.speaker,
+          text: t.text,
+        }));
+        if (options?.initialPrompt?.trim()) {
+          const promptText = options.initialPrompt.trim();
+          setLiveUserSubtitle(toHinglish(promptText));
+          setTranscripts((prev) => [
+            ...prev.slice(-199),
+            {
+              id: `${Date.now()}-you`,
+              speaker: "you",
+              text: toHinglish(promptText),
+              timestamp: Date.now(),
+              via: "text",
+            },
+          ]);
+        }
+        setMicOn(shouldEnableMic);
+        micOnRef.current = shouldEnableMic;
+        nativeBridge.postMessage({
+          action: "start",
+          voiceName: chosenVoice,
+          withMic: shouldEnableMic,
+          recentHistory,
+          initialPrompt: options?.initialPrompt?.trim() || "",
+        });
+        return true;
+      }
 
       // MUST initialize audio contexts directly inside the click gesture
       try {
@@ -1197,6 +1400,35 @@ export function useAllenLive() {
     async (rawText: string) => {
       const text = rawText.trim();
       if (!text) return;
+
+      const nativeBridge = getNativeIosBridge();
+      if (nativeBridge) {
+        if (statusRef.current !== "ready") {
+          await connect({
+            withMic: inputMode === "voice" && micOnRef.current,
+            initialPrompt: text,
+          });
+          return;
+        }
+        currentUserLineRef.current = "";
+        currentAllenLineRef.current = "";
+        userTurnActiveRef.current = false;
+        allenTurnActiveRef.current = false;
+        const displayText = toHinglish(text);
+        setLiveUserSubtitle(displayText);
+        setTranscripts((prev) => [
+          ...prev.slice(-199),
+          {
+            id: `${Date.now()}-you`,
+            speaker: "you",
+            text: displayText,
+            timestamp: Date.now(),
+            via: "text",
+          },
+        ]);
+        nativeBridge.postMessage({ action: "send_text", text });
+        return;
+      }
 
       await ensureOutputAudioContext();
       startSpeechMonitor();
@@ -1437,6 +1669,26 @@ export function useAllenLive() {
   );
 
   const toggleMic = useCallback(async () => {
+    const nativeBridge = getNativeIosBridge();
+    if (nativeBridge) {
+      if (micOnRef.current) {
+        setMicOn(false);
+        micOnRef.current = false;
+        setMicLevel(0);
+        nativeBridge.postMessage({ action: "set_mic", enabled: false });
+        return;
+      }
+      if (statusRef.current !== "ready") {
+        setInputMode("voice");
+        await connect({ withMic: true });
+        return;
+      }
+      setMicOn(true);
+      micOnRef.current = true;
+      nativeBridge.postMessage({ action: "set_mic", enabled: true });
+      return;
+    }
+
     await ensureOutputAudioContext();
     if (micOnRef.current) {
       stopMicCapture();
@@ -1458,9 +1710,44 @@ export function useAllenLive() {
     await startCamera();
   }, [startCamera, stopCamera]);
 
+  const toggleScreenShare = useCallback(async () => {
+    const nativeBridge = getNativeIosBridge();
+    if (nativeBridge) {
+      nativeBridge.postMessage({ action: "start_screen_share" });
+      return;
+    }
+    if (screenOnRef.current) {
+      stopScreenShare();
+      return;
+    }
+    await startScreenShare();
+  }, [startScreenShare, stopScreenShare]);
+
   const switchMode = useCallback(
     async (mode: InputMode) => {
       setInputMode(mode);
+      const nativeBridge = getNativeIosBridge();
+      if (nativeBridge) {
+        if (mode === "silent_type") {
+          setMicOn(false);
+          micOnRef.current = false;
+          setMicLevel(0);
+          nativeBridge.postMessage({ action: "set_mic", enabled: false });
+          if (statusRef.current === "disconnected") {
+            await connect({ withMic: false });
+          }
+        } else {
+          if (statusRef.current === "disconnected") {
+            await connect({ withMic: true });
+          } else if (!micOnRef.current) {
+            setMicOn(true);
+            micOnRef.current = true;
+            nativeBridge.postMessage({ action: "set_mic", enabled: true });
+          }
+        }
+        return;
+      }
+
       if (mode === "silent_type") {
         if (micOnRef.current) {
           stopMicCapture();
@@ -1493,6 +1780,98 @@ export function useAllenLive() {
     [connect, disconnect]
   );
 
+  // Listen to native iOS events when running inside the AllenLive WKWebView wrapper
+  useEffect(() => {
+    window.__allenNativeEvent = (msg) => {
+      if (!msg?.type) return;
+      if (msg.type === "connected" || msg.type === "ready") {
+        statusRef.current = "ready";
+        setStatus("ready");
+        setErrorMessage(null);
+      } else if (msg.type === "status" && msg.status) {
+        statusRef.current = msg.status;
+        setStatus(msg.status);
+        if (typeof msg.micOn === "boolean") {
+          setMicOn(msg.micOn);
+          micOnRef.current = msg.micOn;
+        }
+      } else if (msg.type === "mic_level") {
+        setMicLevel(typeof msg.level === "number" ? msg.level : 0);
+      } else if (msg.type === "speech_level") {
+        const lvl = typeof msg.level === "number" ? msg.level : 0;
+        const speaking = Boolean(msg.speaking);
+        setSpeechLevel(lvl);
+        setIsAllenSpeaking(speaking);
+        isAllenSpeakingRef.current = speaking;
+      } else if (msg.type === "input_transcript" && msg.text) {
+        if (!userTurnActiveRef.current) {
+          currentUserLineRef.current = msg.text;
+          userTurnActiveRef.current = true;
+        } else {
+          currentUserLineRef.current += msg.text;
+        }
+        const cleanUser = toHinglish(currentUserLineRef.current).trim();
+        if (isMeaningfulTranscript(cleanUser)) {
+          setLiveUserSubtitle(cleanUser);
+        }
+      } else if (msg.type === "output_transcript" && msg.text) {
+        if (!allenTurnActiveRef.current) {
+          currentAllenLineRef.current = msg.text;
+          allenTurnActiveRef.current = true;
+        } else {
+          currentAllenLineRef.current += msg.text;
+        }
+        const cleanText = toHinglish(currentAllenLineRef.current).trim();
+        if (isMeaningfulTranscript(cleanText)) {
+          setLiveAllenSubtitle(cleanText);
+        }
+        if (Date.now() - lastExpressionToolTimeRef.current > 2800) {
+          const inferred = inferFallbackExpression(cleanText);
+          if (inferred) {
+            setExpression(inferred);
+          }
+        }
+      } else if (msg.type === "turn_complete") {
+        commitTurnTranscripts();
+      } else if (msg.type === "interrupted") {
+        setIsAllenSpeaking(false);
+        isAllenSpeakingRef.current = false;
+        setSpeechLevel(0);
+        commitTurnTranscripts();
+      } else if (msg.type === "avatar_action") {
+        if (msg.name === "setExpression") {
+          const exp = String(msg.args?.expression ?? "") as AllenExpression;
+          if (ALLOWED_EXPRESSIONS.has(exp)) {
+            lastExpressionToolTimeRef.current = Date.now();
+            setExpression(exp);
+          }
+        } else if (msg.name === "performGesture") {
+          const gest = String(msg.args?.gesture ?? "") as AllenGesture;
+          if (ALLOWED_GESTURES.has(gest)) {
+            triggerGesture(gest);
+          }
+        }
+      } else if (msg.type === "screen_broadcast") {
+        setScreenOn(Boolean(msg.active));
+        screenOnRef.current = Boolean(msg.active);
+      } else if (msg.type === "error") {
+        statusRef.current = "error";
+        setStatus("error");
+        setErrorMessage(msg.message || "Live connection error.");
+        setMicOn(false);
+        micOnRef.current = false;
+      } else if (msg.type === "closed") {
+        statusRef.current = "disconnected";
+        setStatus("disconnected");
+        setMicOn(false);
+        micOnRef.current = false;
+      }
+    };
+    return () => {
+      delete window.__allenNativeEvent;
+    };
+  }, [commitTurnTranscripts, triggerGesture]);
+
   // Keep AudioContexts resumed when user switches tabs/windows
   useEffect(() => {
     const onVisibility = () => {
@@ -1524,10 +1903,12 @@ export function useAllenLive() {
         clearInterval(videoIntervalRef.current);
       }
       hiddenCamVideoRef.current?.remove();
+      hiddenScreenVideoRef.current?.remove();
       stopCamera();
+      stopScreenShare();
       disconnect();
     };
-  }, [disconnect, stopCamera]);
+  }, [disconnect, stopCamera, stopScreenShare]);
 
   return {
     status,
@@ -1549,6 +1930,11 @@ export function useAllenLive() {
     toggleCamera,
     switchCameraFacing,
     toggleCameraZoomMode,
+    screenOn,
+    screenStream,
+    screenPolicyNotice,
+    clearScreenPolicyNotice: () => setScreenPolicyNotice(null),
+    toggleScreenShare,
     sharedSnapshotUrl,
     shareSnapshotBlob,
     clearSharedSnapshot,

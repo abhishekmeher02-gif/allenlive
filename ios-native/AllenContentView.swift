@@ -1,158 +1,85 @@
-import AVFoundation
 import ReplayKit
 import SwiftUI
+import WebKit
 
-/// Drop-in SwiftUI screen for the Xcode iOS app (`ContentView.swift`).
+/// Full-screen WKWebView shell displaying the exact Allen Live UI, paired with
+/// native Background Audio + ReplayKit System Broadcast Picker.
 struct AllenContentView: View {
     @StateObject private var client = AllenLiveClient()
-    @State private var typedMessage = ""
 
     var body: some View {
         ZStack {
-            Color(red: 0.04, green: 0.04, blue: 0.06).ignoresSafeArea()
+            Color(red: 8.0 / 255.0, green: 12.0 / 255.0, blue: 21.0 / 255.0)
+                .ignoresSafeArea()
 
-            VStack(spacing: 16) {
-                HStack {
-                    Text("Allen Live")
-                        .font(.title2.bold())
-                        .foregroundColor(.white)
-                    Spacer()
-                    Text(client.isConnected ? "LIVE" : client.isConnecting ? "CONNECTING..." : "IDLE")
-                        .font(.caption.bold())
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(client.isConnected ? Color.green.opacity(0.2) : Color.white.opacity(0.08))
-                        .foregroundColor(client.isConnected ? .green : .gray)
-                        .cornerRadius(8)
-                }
+            AllenWebViewContainer(client: client)
+                .ignoresSafeArea(edges: .bottom)
 
-                if let err = client.errorMessage {
-                    Text(err)
-                        .font(.caption)
-                        .foregroundColor(.red)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.red.opacity(0.12))
-                        .cornerRadius(10)
-                }
+            // Hidden ReplayKit system picker triggered programmatically when user taps Share Screen in Web UI
+            HiddenBroadcastPicker(client: client)
+                .frame(width: 1, height: 1)
+                .opacity(0.015)
+                .allowsHitTesting(false)
+        }
+        .preferredColorScheme(.dark)
+    }
+}
 
-                if client.isCameraOn {
-                    VStack(spacing: 8) {
-                        CameraPreviewLayerView(session: client.captureSession)
-                            .frame(width: 180, height: 180)
-                            .clipShape(RoundedRectangle(cornerRadius: 16))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 16)
-                                    .stroke(Color.white.opacity(0.15), lineWidth: 1)
-                            )
+private struct AllenWebViewContainer: UIViewRepresentable {
+    let client: AllenLiveClient
 
-                        HStack(spacing: 10) {
-                            Button("Flip") { client.flipCamera() }
-                                .buttonStyle(.bordered)
-                            if client.isBackCamera {
-                                Button(client.isWideCamera ? "0.5x Wide" : "1x") {
-                                    client.toggleWideCamera()
-                                }
-                                .buttonStyle(.bordered)
-                            }
-                        }
-                        .font(.caption)
-                    }
-                }
+    func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
 
-                VStack(alignment: .leading, spacing: 8) {
-                    if !client.liveUserSubtitle.isEmpty {
-                        Text("You: \(client.liveUserSubtitle)")
-                            .font(.subheadline)
-                            .foregroundColor(.white.opacity(0.85))
-                    }
-                    if !client.liveAllenSubtitle.isEmpty {
-                        Text("Allen: \(client.liveAllenSubtitle)")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundColor(.cyan)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding()
-                .background(Color.white.opacity(0.05))
-                .cornerRadius(14)
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        config.websiteDataStore = .default()
+        config.userContentController.add(client, name: "allenNative")
 
-                Spacer()
+        let webView = WKWebView(frame: .zero, configuration: config)
+        webView.uiDelegate = context.coordinator
+        webView.isOpaque = false
+        webView.backgroundColor = UIColor(red: 8.0 / 255.0, green: 12.0 / 255.0, blue: 21.0 / 255.0, alpha: 1.0)
+        webView.scrollView.backgroundColor = webView.backgroundColor
+        webView.scrollView.bounces = false
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
 
-                HStack(spacing: 12) {
-                    Button {
-                        if client.isConnected {
-                            client.stopLive()
-                        } else {
-                            client.startLive()
-                        }
-                    } label: {
-                        Text(client.isConnected ? "End Live" : "Start Live")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 14)
-                            .background(client.isConnected ? Color.red : Color.cyan)
-                            .foregroundColor(.black)
-                            .cornerRadius(14)
-                    }
+        client.webView = webView
+        webView.load(URLRequest(url: AllenConfig.webAppURL))
+        return webView
+    }
 
-                    Button {
-                        client.toggleCamera()
-                    } label: {
-                        Image(systemName: client.isCameraOn ? "video.fill" : "video")
-                            .padding(14)
-                            .background(Color.white.opacity(0.1))
-                            .foregroundColor(.white)
-                            .cornerRadius(14)
-                    }
+    func updateUIView(_ uiView: WKWebView, context: Context) {}
 
-                    BroadcastPickerRepresentable()
-                        .frame(width: 50, height: 50)
-                        .background(Color.white.opacity(0.1))
-                        .cornerRadius(14)
-                }
-
-                HStack {
-                    TextField("Silent type to Allen...", text: $typedMessage)
-                        .textFieldStyle(.roundedBorder)
-                    Button("Send") {
-                        client.sendText(typedMessage)
-                        typedMessage = ""
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!client.isConnected || typedMessage.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
-            }
-            .padding()
+    final class Coordinator: NSObject, WKUIDelegate {
+        @available(iOS 15.0, *)
+        func webView(
+            _ webView: WKWebView,
+            requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+            initiatedByFrame frame: WKFrameInfo,
+            type: WKMediaCaptureType,
+            decisionHandler: @escaping (WKPermissionDecision) -> Void
+        ) {
+            decisionHandler(.grant)
         }
     }
 }
 
-private struct BroadcastPickerRepresentable: UIViewRepresentable {
+private struct HiddenBroadcastPicker: UIViewRepresentable {
+    let client: AllenLiveClient
+
     func makeUIView(context: Context) -> RPSystemBroadcastPickerView {
-        let picker = RPSystemBroadcastPickerView(frame: CGRect(x: 0, y: 0, width: 50, height: 50))
+        let picker = RPSystemBroadcastPickerView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
         picker.preferredExtension = AllenConfig.broadcastExtensionBundleID
         picker.showsMicrophoneButton = false
+        client.broadcastPicker = picker
         return picker
     }
 
-    func updateUIView(_ uiView: RPSystemBroadcastPickerView, context: Context) {}
-}
-
-private struct CameraPreviewLayerView: UIViewRepresentable {
-    let session: AVCaptureSession
-
-    func makeUIView(context: Context) -> PreviewUIView {
-        let view = PreviewUIView()
-        view.videoPreviewLayer.session = session
-        view.videoPreviewLayer.videoGravity = .resizeAspectFill
-        return view
-    }
-
-    func updateUIView(_ uiView: PreviewUIView, context: Context) {}
-
-    final class PreviewUIView: UIView {
-        override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
-        var videoPreviewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+    func updateUIView(_ uiView: RPSystemBroadcastPickerView, context: Context) {
+        uiView.preferredExtension = AllenConfig.broadcastExtensionBundleID
     }
 }

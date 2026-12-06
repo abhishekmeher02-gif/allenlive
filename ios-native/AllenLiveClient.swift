@@ -1,21 +1,13 @@
 import AVFoundation
-import Combine
-import CoreImage
 import Foundation
+import ReplayKit
 import UIKit
+import WebKit
 
-/// Native iOS WebSocket + Background Audio + Foreground Square Camera client for Allen Live (`/ws/live`).
-final class AllenLiveClient: NSObject, ObservableObject, URLSessionWebSocketDelegate, AVCaptureVideoDataOutputSampleBufferDelegate {
-    @Published var isConnected = false
-    @Published var isConnecting = false
-    @Published var isCameraOn = false
-    @Published var isBackCamera = false
-    @Published var isWideCamera = false
-    @Published var liveUserSubtitle = ""
-    @Published var liveAllenSubtitle = ""
-    @Published var errorMessage: String?
-
-    let captureSession = AVCaptureSession()
+/// Native iOS Background Audio + WebSocket + WKWebView Bridge + ReplayKit trigger for Allen Live.
+final class AllenLiveClient: NSObject, ObservableObject, URLSessionWebSocketDelegate, WKScriptMessageHandler {
+    weak var webView: WKWebView?
+    weak var broadcastPicker: RPSystemBroadcastPickerView?
 
     private var webSocketTask: URLSessionWebSocketTask?
     private let audioEngine = AVAudioEngine()
@@ -27,22 +19,92 @@ final class AllenLiveClient: NSObject, ObservableObject, URLSessionWebSocketDele
         interleaved: false
     )!
 
-    private let cameraQueue = DispatchQueue(label: "allen.camera.queue")
-    private let videoOutput = AVCaptureVideoDataOutput()
-    private var lastCameraFrameSentAt: CFTimeInterval = 0
-    private var userTurnActive = false
-    private var allenTurnActive = false
+    private var isConnected = false
+    private var isConnecting = false
+    private var isMicEnabled = true
+    private var isSpeakerMuted = false
+    private var audioTapInstalled = false
+    private var pendingInitialPrompt = ""
+    private var activeBufferCount = 0
+    private var lastMicMeterSentAt: CFTimeInterval = 0
 
-    func startLive(voiceName: String = "Puck") {
-        guard !isConnected, !isConnecting else { return }
-        errorMessage = nil
+    override init() {
+        super.init()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAudioInterruption(_:)),
+            name: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance()
+        )
+    }
 
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    // MARK: - WKScriptMessageHandler (Web UI -> Native Swift)
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "allenNative",
+              let body = message.body as? [String: Any],
+              let action = body["action"] as? String else { return }
+
+        switch action {
+        case "start":
+            let voice = (body["voiceName"] as? String) ?? "Puck"
+            let withMic = (body["withMic"] as? Bool) ?? true
+            let history = (body["recentHistory"] as? [[String: Any]]) ?? []
+            let initialPrompt = (body["initialPrompt"] as? String) ?? ""
+            startLive(voiceName: voice, withMic: withMic, recentHistory: history, initialPrompt: initialPrompt)
+        case "stop":
+            stopLive()
+        case "set_mic":
+            isMicEnabled = (body["enabled"] as? Bool) ?? true
+            if !isMicEnabled {
+                sendJSON(["type": "audio_end"])
+                emitToWeb(["type": "mic_level", "level": 0])
+            }
+        case "set_speaker_muted":
+            isSpeakerMuted = (body["muted"] as? Bool) ?? false
+            playerNode.volume = isSpeakerMuted ? 0.0 : 1.0
+        case "send_text":
+            if let text = body["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                sendText(text)
+            }
+        case "visual_cue":
+            if let text = body["text"] as? String, isConnected {
+                sendJSON(["type": "visual_cue", "text": text])
+            }
+        case "video_frame":
+            if let data = body["data"] as? String, isConnected {
+                let source = (body["source"] as? String) ?? "camera"
+                sendJSON(["type": "video", "data": data, "source": source])
+            }
+        case "start_screen_share":
+            triggerBroadcastPicker()
+        default:
+            break
+        }
+    }
+
+    // MARK: - Live Session Control
+
+    func startLive(
+        voiceName: String = "Puck",
+        withMic: Bool = true,
+        recentHistory: [[String: Any]] = [],
+        initialPrompt: String = ""
+    ) {
+        if isConnected || isConnecting { return }
         if AllenConfig.relayKey == "REPLACE_WITH_YOUR_OWN_SECRET_KEY" || AllenConfig.relayKey.count < 12 {
-            errorMessage = "Set a 12+ character relayKey in AllenConfig.swift first."
+            emitToWeb(["type": "error", "message": "Relay key missing in build config."])
             return
         }
 
         isConnecting = true
+        isMicEnabled = withMic
+        pendingInitialPrompt = initialPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+
         configureBackgroundAudioSession()
         startAudioEngine()
 
@@ -54,152 +116,51 @@ final class AllenLiveClient: NSObject, ObservableObject, URLSessionWebSocketDele
         sendJSON([
             "type": "start",
             "voiceName": voiceName,
+            "recentHistory": recentHistory,
             "relayKey": AllenConfig.relayKey,
         ])
         receiveLoop()
     }
 
     func stopLive() {
-        stopCamera()
+        isConnected = false
+        isConnecting = false
+        pendingInitialPrompt = ""
+        activeBufferCount = 0
+
         sendJSON(["type": "stop"])
         webSocketTask?.cancel(with: .normalClosure, reason: nil)
         webSocketTask = nil
-        audioEngine.inputNode.removeTap(onBus: 0)
-        audioEngine.stop()
+
+        if audioTapInstalled {
+            audioEngine.inputNode.removeTap(onBus: 0)
+            audioTapInstalled = false
+        }
         playerNode.stop()
-        isConnected = false
-        isConnecting = false
+        audioEngine.stop()
+
+        emitToWeb(["type": "speech_level", "level": 0, "speaking": false])
+        emitToWeb(["type": "mic_level", "level": 0])
+        emitToWeb(["type": "status", "status": "disconnected", "micOn": false])
     }
 
     func sendText(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isConnected, !trimmed.isEmpty else { return }
-        liveUserSubtitle = trimmed
-        allenTurnActive = false
+        stopPlaybackOnly()
         sendJSON(["type": "text", "text": trimmed])
     }
 
-    // MARK: - Foreground Square Camera (1:1, Front/Back Flip, 0.5x Ultra-Wide when supported)
-
-    func toggleCamera() {
-        if isCameraOn {
-            stopCamera()
-        } else {
-            startCamera()
-        }
-    }
-
-    func flipCamera() {
-        isBackCamera.toggle()
-        if isCameraOn {
-            stopCamera()
-            startCamera()
-        }
-    }
-
-    func toggleWideCamera() {
-        isWideCamera.toggle()
-        if isCameraOn {
-            stopCamera()
-            startCamera()
-        }
-    }
-
-    private func startCamera() {
-        cameraQueue.async { [weak self] in
-            guard let self else { return }
-            self.captureSession.beginConfiguration()
-            self.captureSession.sessionPreset = .vga640x480
-
-            for input in self.captureSession.inputs {
-                self.captureSession.removeInput(input)
+    private func triggerBroadcastPicker() {
+        DispatchQueue.main.async { [weak self] in
+            guard let picker = self?.broadcastPicker else { return }
+            for subview in picker.subviews {
+                if let button = subview as? UIButton {
+                    button.sendActions(for: .touchUpInside)
+                    return
+                }
             }
-            for output in self.captureSession.outputs {
-                self.captureSession.removeOutput(output)
-            }
-
-            let position: AVCaptureDevice.Position = self.isBackCamera ? .back : .front
-            let deviceTypes: [AVCaptureDevice.DeviceType] = self.isBackCamera && self.isWideCamera
-                ? [.builtInUltraWideCamera, .builtInWideAngleCamera]
-                : [.builtInWideAngleCamera]
-
-            let discovery = AVCaptureDevice.DiscoverySession(
-                deviceTypes: deviceTypes,
-                mediaType: .video,
-                position: position
-            )
-
-            guard let device = discovery.devices.first,
-                  let input = try? AVCaptureDeviceInput(device: device),
-                  self.captureSession.canAddInput(input) else {
-                self.captureSession.commitConfiguration()
-                DispatchQueue.main.async { self.errorMessage = "Could not open iPhone camera." }
-                return
-            }
-
-            self.captureSession.addInput(input)
-            self.videoOutput.setSampleBufferDelegate(self, queue: self.cameraQueue)
-            self.videoOutput.alwaysDiscardsLateVideoFrames = true
-            if self.captureSession.canAddOutput(self.videoOutput) {
-                self.captureSession.addOutput(self.videoOutput)
-            }
-
-            if let conn = self.videoOutput.connection(with: .video), conn.isVideoOrientationSupported {
-                conn.videoOrientation = .portrait
-            }
-
-            self.captureSession.commitConfiguration()
-            self.captureSession.startRunning()
-            DispatchQueue.main.async { self.isCameraOn = true }
         }
-    }
-
-    private func stopCamera() {
-        cameraQueue.async { [weak self] in
-            guard let self else { return }
-            if self.captureSession.isRunning {
-                self.captureSession.stopRunning()
-            }
-            DispatchQueue.main.async { self.isCameraOn = false }
-        }
-    }
-
-    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard isConnected else { return }
-        let now = CACurrentMediaTime()
-        guard now - lastCameraFrameSentAt >= 1.0 else { return }
-        lastCameraFrameSentAt = now
-
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        let context = CIContext()
-        guard let cgImage = context.createCGImage(ciImage, from: ciImage.extent) else { return }
-
-        // Render square 640x640 JPEG (0.5x shows uncropped fit; 1x fills square)
-        let targetSize = CGSize(width: 640, height: 640)
-        let renderer = UIGraphicsImageRenderer(size: targetSize)
-        let jpeg = renderer.jpegData(withCompressionQuality: 0.68) { ctx in
-            UIColor.black.setFill()
-            ctx.fill(CGRect(origin: .zero, size: targetSize))
-            let image = UIImage(cgImage: cgImage)
-            let scale = isWideCamera
-                ? min(targetSize.width / image.size.width, targetSize.height / image.size.height)
-                : max(targetSize.width / image.size.width, targetSize.height / image.size.height)
-            let drawW = image.size.width * scale
-            let drawH = image.size.height * scale
-            image.draw(in: CGRect(
-                x: (targetSize.width - drawW) / 2,
-                y: (targetSize.height - drawH) / 2,
-                width: drawW,
-                height: drawH
-            ))
-        }
-
-        sendJSON([
-            "type": "video",
-            "data": jpeg.base64EncodedString(),
-            "source": "camera",
-        ])
     }
 
     // MARK: - Background Audio Session & Engine
@@ -214,14 +175,35 @@ final class AllenLiveClient: NSObject, ObservableObject, URLSessionWebSocketDele
         try? session.setActive(true)
     }
 
+    @objc private func handleAudioInterruption(_ notification: Notification) {
+        guard let info = notification.userInfo,
+              let typeValue = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: typeValue) else { return }
+
+        if type == .ended, isConnected {
+            configureBackgroundAudioSession()
+            if !audioEngine.isRunning {
+                try? audioEngine.start()
+            }
+            if !playerNode.isPlaying {
+                playerNode.play()
+            }
+        }
+    }
+
     private func startAudioEngine() {
         if !audioEngine.attachedNodes.contains(playerNode) {
             audioEngine.attach(playerNode)
             audioEngine.connect(playerNode, to: audioEngine.mainMixerNode, format: outputFormat)
         }
+        playerNode.volume = isSpeakerMuted ? 0.0 : 1.0
 
         let inputNode = audioEngine.inputNode
-        inputNode.removeTap(onBus: 0)
+        if audioTapInstalled {
+            inputNode.removeTap(onBus: 0)
+            audioTapInstalled = false
+        }
+
         let inputFormat = inputNode.outputFormat(forBus: 0)
         guard let targetFormat = AVAudioFormat(
             commonFormat: .pcmFormatInt16,
@@ -232,7 +214,22 @@ final class AllenLiveClient: NSObject, ObservableObject, URLSessionWebSocketDele
         let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else { return }
 
         inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
-            guard let self, self.isConnected else { return }
+            guard let self, self.isConnected, self.isMicEnabled else { return }
+
+            let now = CACurrentMediaTime()
+            if now - self.lastMicMeterSentAt >= 0.12, let floatCh = buffer.floatChannelData?[0], buffer.frameLength > 0 {
+                self.lastMicMeterSentAt = now
+                let count = Int(buffer.frameLength)
+                var sumSq: Float = 0
+                for i in stride(from: 0, to: count, by: 4) {
+                    let s = floatCh[i]
+                    sumSq += s * s
+                }
+                let rms = sqrt(sumSq / Float(max(1, count / 4)))
+                let level = min(1.0, Double(rms * 5.5))
+                self.emitToWeb(["type": "mic_level", "level": level])
+            }
+
             let frameCapacity = AVAudioFrameCount(
                 Double(buffer.frameLength) * (16000.0 / inputFormat.sampleRate)
             )
@@ -256,6 +253,7 @@ final class AllenLiveClient: NSObject, ObservableObject, URLSessionWebSocketDele
                 self.sendJSON(["type": "audio", "data": data.base64EncodedString()])
             }
         }
+        audioTapInstalled = true
 
         try? audioEngine.start()
         playerNode.play()
@@ -281,9 +279,9 @@ final class AllenLiveClient: NSObject, ObservableObject, URLSessionWebSocketDele
             case .failure(let err):
                 DispatchQueue.main.async {
                     if self.isConnected || self.isConnecting {
-                        self.errorMessage = err.localizedDescription
                         self.isConnected = false
                         self.isConnecting = false
+                        self.emitToWeb(["type": "error", "message": err.localizedDescription])
                     }
                 }
             }
@@ -292,49 +290,44 @@ final class AllenLiveClient: NSObject, ObservableObject, URLSessionWebSocketDele
 
     private func handleServerMessage(type: String, json: [String: Any]) {
         switch type {
-        case "connected", "ready":
+        case "ready", "connected":
             isConnected = true
             isConnecting = false
+            emitToWeb(["type": type])
+            if type == "connected" && !pendingInitialPrompt.isEmpty {
+                let prompt = pendingInitialPrompt
+                pendingInitialPrompt = ""
+                sendJSON(["type": "text", "text": prompt])
+            }
         case "audio":
             if let b64 = json["data"] as? String, let pcmData = Data(base64Encoded: b64) {
                 playPCM24k(pcmData)
             }
-        case "input_transcript":
-            if let t = json["text"] as? String {
-                if !userTurnActive {
-                    liveUserSubtitle = t
-                    userTurnActive = true
-                } else {
-                    liveUserSubtitle += t
-                }
-            }
-        case "output_transcript":
-            if let t = json["text"] as? String {
-                userTurnActive = false
-                if !allenTurnActive {
-                    liveAllenSubtitle = t
-                    allenTurnActive = true
-                } else {
-                    liveAllenSubtitle += t
-                }
-            }
-        case "turn_complete":
-            userTurnActive = false
-            allenTurnActive = false
+        case "input_transcript", "output_transcript", "turn_complete":
+            emitToWeb(json)
+        case "avatar_action":
+            emitToWeb(json)
         case "interrupted":
-            allenTurnActive = false
-            playerNode.stop()
-            playerNode.play()
+            stopPlaybackOnly()
+            emitToWeb(["type": "interrupted"])
         case "error":
-            errorMessage = json["message"] as? String ?? "Connection error."
             isConnected = false
             isConnecting = false
+            emitToWeb(["type": "error", "message": (json["message"] as? String) ?? "Live error."])
         case "closed":
             isConnected = false
             isConnecting = false
+            emitToWeb(["type": "closed"])
         default:
             break
         }
+    }
+
+    private func stopPlaybackOnly() {
+        activeBufferCount = 0
+        playerNode.stop()
+        playerNode.play()
+        emitToWeb(["type": "speech_level", "level": 0, "speaking": false])
     }
 
     private func playPCM24k(_ data: Data) {
@@ -344,18 +337,43 @@ final class AllenLiveClient: NSObject, ObservableObject, URLSessionWebSocketDele
               let floatPtr = buffer.floatChannelData?[0] else { return }
 
         buffer.frameLength = AVAudioFrameCount(sampleCount)
+        var sumSq: Float = 0
         data.withUnsafeBytes { raw in
             let int16Ptr = raw.bindMemory(to: Int16.self)
             for i in 0..<sampleCount {
-                floatPtr[i] = Float(int16Ptr[i]) / 32768.0
+                let sample = Float(int16Ptr[i]) / 32768.0
+                floatPtr[i] = sample
+                sumSq += sample * sample
             }
         }
-        playerNode.scheduleBuffer(buffer)
+
+        let rms = sqrt(sumSq / Float(sampleCount))
+        let level = min(1.0, Double(rms * 3.8))
+        activeBufferCount += 1
+        emitToWeb(["type": "speech_level", "level": level, "speaking": true])
+
+        playerNode.scheduleBuffer(buffer) { [weak self] in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.activeBufferCount = max(0, self.activeBufferCount - 1)
+                if self.activeBufferCount == 0 {
+                    self.emitToWeb(["type": "speech_level", "level": 0, "speaking": false])
+                }
+            }
+        }
     }
 
     private func sendJSON(_ dict: [String: Any]) {
         guard let data = try? JSONSerialization.data(withJSONObject: dict),
               let str = String(data: data, encoding: .utf8) else { return }
         webSocketTask?.send(.string(str)) { _ in }
+    }
+
+    private func emitToWeb(_ dict: [String: Any]) {
+        guard let data = try? JSONSerialization.data(withJSONObject: dict),
+              let jsonStr = String(data: data, encoding: .utf8) else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.webView?.evaluateJavaScript("window.__allenNativeEvent && window.__allenNativeEvent(\(jsonStr));")
+        }
     }
 }
