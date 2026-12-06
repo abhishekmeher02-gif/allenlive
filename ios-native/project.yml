@@ -14,6 +14,7 @@ targets:
       - path: AllenConfig.swift
       - path: AllenLiveClient.swift
       - path: AllenContentView.swift
+      - path: Assets.xcassets
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.allenlive.app
@@ -22,6 +23,7 @@ targets:
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "5.0"
         CODE_SIGN_STYLE: Manual
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     info:
       path: Info-App.plist
       properties:
