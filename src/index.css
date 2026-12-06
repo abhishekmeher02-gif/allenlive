@@ -1,0 +1,60 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  body {
+    font-family: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+
+  .font-mono {
+    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@keyframes subtle-breathe {
+  0%, 100% {
+    transform: translateY(0px) scaleY(1);
+  }
+  50% {
+    transform: translateY(-2.5px) scaleY(1.008);
+  }
+}
+
+@keyframes head-bob-idle {
+  0%, 100% {
+    transform: translateY(0px) rotate(0deg);
+  }
+  50% {
+    transform: translateY(-1.5px) rotate(0.4deg);
+  }
+}
+
+@keyframes gesture-wave {
+  0% { transform: rotate(0deg); }
+  20% { transform: rotate(-28deg); }
+  40% { transform: rotate(-10deg); }
+  60% { transform: rotate(-30deg); }
+  80% { transform: rotate(-12deg); }
+  100% { transform: rotate(0deg); }
+}
+
+.animate-breathe {
+  animation: subtle-breathe 4.2s ease-in-out infinite;
+}
+
+.animate-head-idle {
+  animation: head-bob-idle 5.5s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-breathe,
+  .animate-head-idle {
+    animation: none !important;
+  }
+}

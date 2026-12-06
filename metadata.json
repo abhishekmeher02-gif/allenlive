@@ -1,0 +1,6 @@
+{
+  "name": "Allen Live",
+  "description": "Real-time AI friend with live voice, silent type-to-voice, simultaneous camera & screen share, autonomous expressions, and live lip-sync.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

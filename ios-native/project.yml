@@ -1,0 +1,68 @@
+name: AllenLive
+options:
+  bundleIdPrefix: com.allenlive
+  deploymentTarget:
+    iOS: "16.0"
+
+targets:
+  AllenLive:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: AllenLiveApp.swift
+      - path: AllenConfig.swift
+      - path: AllenLiveClient.swift
+      - path: AllenContentView.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.allenlive.app
+        PRODUCT_NAME: AllenLive
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        CODE_SIGN_STYLE: Manual
+    info:
+      path: Info-App.plist
+      properties:
+        CFBundleDisplayName: Allen Live
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "1"
+        UILaunchScreen: {}
+        UIBackgroundModes:
+          - audio
+        NSMicrophoneUsageDescription: Talk live with Allen in foreground and background.
+        NSCameraUsageDescription: Show your live camera feed to Allen.
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+    dependencies:
+      - target: AllenBroadcastExtension
+        embed: true
+
+  AllenBroadcastExtension:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: AllenConfig.swift
+      - path: AllenBroadcastHandler.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.allenlive.app.AllenBroadcastExtension
+        PRODUCT_NAME: AllenBroadcastExtension
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        CODE_SIGN_STYLE: Manual
+        SKIP_INSTALL: YES
+    info:
+      path: Info-Extension.plist
+      properties:
+        CFBundleDisplayName: Allen Screen Share
+        CFBundleShortVersionString: "1.0"
+        CFBundleVersion: "1"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.broadcast-services-upload
+          NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).AllenBroadcastHandler"
+          NSExtensionAttributes:
+            RPBroadcastProcessMode: RPBroadcastProcessModeSampleBuffer
