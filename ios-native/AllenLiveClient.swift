@@ -25,7 +25,10 @@ final class AllenLiveClient: NSObject, ObservableObject, URLSessionWebSocketDele
     private var isSpeakerMuted = false
     private var audioTapInstalled = false
     private var pendingInitialPrompt = ""
+    private let playbackLock = NSLock()
     private var activeBufferCount = 0
+    private var playbackGeneration = 0
+    private var lastPlaybackEndedAt: CFTimeInterval = 0
     private var lastMicMeterSentAt: CFTimeInterval = 0
 
     override init() {
@@ -34,6 +37,12 @@ final class AllenLiveClient: NSObject, ObservableObject, URLSessionWebSocketDele
             self,
             selector: #selector(handleAudioInterruption(_:)),
             name: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance()
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleRouteChange(_:)),
+            name: AVAudioSession.routeChangeNotification,
             object: AVAudioSession.sharedInstance()
         )
     }
@@ -126,7 +135,11 @@ final class AllenLiveClient: NSObject, ObservableObject, URLSessionWebSocketDele
         isConnected = false
         isConnecting = false
         pendingInitialPrompt = ""
+        playbackLock.lock()
+        playbackGeneration += 1
         activeBufferCount = 0
+        lastPlaybackEndedAt = 0
+        playbackLock.unlock()
 
         sendJSON(["type": "stop"])
         webSocketTask?.cancel(with: .normalClosure, reason: nil)
@@ -163,7 +176,7 @@ final class AllenLiveClient: NSObject, ObservableObject, URLSessionWebSocketDele
         }
     }
 
-    // MARK: - Background Audio Session & Engine
+    // MARK: - Background Audio Session & Engine (Hardware AEC + Clean Routing)
 
     private func configureBackgroundAudioSession() {
         let session = AVAudioSession.sharedInstance()
@@ -172,7 +185,30 @@ final class AllenLiveClient: NSObject, ObservableObject, URLSessionWebSocketDele
             mode: .voiceChat,
             options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers]
         )
+        try? session.setPreferredIOBufferDuration(0.02)
         try? session.setActive(true)
+        ensureSpeakerRouteIfNoHeadphones(session)
+    }
+
+    private func ensureSpeakerRouteIfNoHeadphones(_ session: AVAudioSession) {
+        let externalPorts: Set<AVAudioSession.Port> = [
+            .headphones,
+            .bluetoothA2DP,
+            .bluetoothHFP,
+            .bluetoothLE,
+            .usbAudio,
+            .carAudio,
+            .lineOut,
+        ]
+        let hasExternalAudio = session.currentRoute.outputs.contains { externalPorts.contains($0.portType) }
+        if !hasExternalAudio {
+            try? session.overrideOutputAudioPort(.speaker)
+        }
+    }
+
+    @objc private func handleRouteChange(_ notification: Notification) {
+        guard isConnected || isConnecting else { return }
+        ensureSpeakerRouteIfNoHeadphones(AVAudioSession.sharedInstance())
     }
 
     @objc private func handleAudioInterruption(_ notification: Notification) {
@@ -192,11 +228,9 @@ final class AllenLiveClient: NSObject, ObservableObject, URLSessionWebSocketDele
     }
 
     private func startAudioEngine() {
-        if !audioEngine.attachedNodes.contains(playerNode) {
-            audioEngine.attach(playerNode)
-            audioEngine.connect(playerNode, to: audioEngine.mainMixerNode, format: outputFormat)
+        if audioEngine.isRunning {
+            audioEngine.stop()
         }
-        playerNode.volume = isSpeakerMuted ? 0.0 : 1.0
 
         let inputNode = audioEngine.inputNode
         if audioTapInstalled {
@@ -204,40 +238,74 @@ final class AllenLiveClient: NSObject, ObservableObject, URLSessionWebSocketDele
             audioTapInstalled = false
         }
 
-        let inputFormat = inputNode.outputFormat(forBus: 0)
-        guard let targetFormat = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
-            sampleRate: 16000,
-            channels: 1,
-            interleaved: true
-        ),
-        let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else { return }
+        // Enable Apple's hardware VoiceProcessingIO (AEC + noise suppression + AGC) BEFORE querying formats.
+        do {
+            try inputNode.setVoiceProcessingEnabled(true)
+            inputNode.isVoiceProcessingBypassed = false
+            inputNode.isVoiceProcessingAGCEnabled = true
+        } catch {
+            // Continue gracefully if unavailable on the active route.
+        }
 
-        inputNode.installTap(onBus: 0, bufferSize: 4096, format: inputFormat) { [weak self] buffer, _ in
+        if !audioEngine.attachedNodes.contains(playerNode) {
+            audioEngine.attach(playerNode)
+        }
+        audioEngine.disconnectNodeOutput(playerNode)
+        audioEngine.connect(playerNode, to: audioEngine.mainMixerNode, format: outputFormat)
+        audioEngine.connect(audioEngine.mainMixerNode, to: audioEngine.outputNode, format: nil)
+        playerNode.volume = isSpeakerMuted ? 0.0 : 1.0
+
+        let inputFormat = inputNode.outputFormat(forBus: 0)
+        guard inputFormat.sampleRate > 0,
+              inputFormat.channelCount > 0,
+              let targetFormat = AVAudioFormat(
+                  commonFormat: .pcmFormatInt16,
+                  sampleRate: 16000,
+                  channels: 1,
+                  interleaved: true
+              ),
+              let converter = AVAudioConverter(from: inputFormat, to: targetFormat) else { return }
+
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: inputFormat) { [weak self] buffer, _ in
             guard let self, self.isConnected, self.isMicEnabled else { return }
 
             let now = CACurrentMediaTime()
-            if now - self.lastMicMeterSentAt >= 0.12, let floatCh = buffer.floatChannelData?[0], buffer.frameLength > 0 {
-                self.lastMicMeterSentAt = now
+            var rms: Float = 0
+            if let floatCh = buffer.floatChannelData?[0], buffer.frameLength > 0 {
                 let count = Int(buffer.frameLength)
                 var sumSq: Float = 0
-                for i in stride(from: 0, to: count, by: 4) {
+                for i in stride(from: 0, to: count, by: 2) {
                     let s = floatCh[i]
                     sumSq += s * s
                 }
-                let rms = sqrt(sumSq / Float(max(1, count / 4)))
-                let level = min(1.0, Double(rms * 5.5))
+                rms = sqrt(sumSq / Float(max(1, (count + 1) / 2)))
+            }
+
+            // While Allen is speaking on loudspeaker (and 250ms after), gate tiny residual room echo
+            // so Gemini does not cut Allen off mid-sentence. Real speech passes right through for barge-in.
+            self.playbackLock.lock()
+            let speakerActiveRecently = self.activeBufferCount > 0 || (now - self.lastPlaybackEndedAt) < 0.25
+            self.playbackLock.unlock()
+            let isResidualEchoOnly = speakerActiveRecently && !self.isSpeakerMuted && rms < 0.010
+
+            if now - self.lastMicMeterSentAt >= 0.12 {
+                self.lastMicMeterSentAt = now
+                let level = isResidualEchoOnly ? 0.0 : min(1.0, Double(rms * 5.5))
                 self.emitToWeb(["type": "mic_level", "level": level])
             }
 
+            if isResidualEchoOnly {
+                return
+            }
+
             let frameCapacity = AVAudioFrameCount(
-                Double(buffer.frameLength) * (16000.0 / inputFormat.sampleRate)
-            )
+                ceil(Double(buffer.frameLength) * (16000.0 / inputFormat.sampleRate))
+            ) + 64
             guard let pcmBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: frameCapacity) else { return }
 
             var error: NSError?
             var consumed = false
-            converter.convert(to: pcmBuffer, error: &error) { _, outStatus in
+            let status = converter.convert(to: pcmBuffer, error: &error) { _, outStatus in
                 if consumed {
                     outStatus.pointee = .noDataNow
                     return nil
@@ -247,7 +315,12 @@ final class AllenLiveClient: NSObject, ObservableObject, URLSessionWebSocketDele
                 return buffer
             }
 
-            if let dataPtr = pcmBuffer.int16ChannelData?[0], pcmBuffer.frameLength > 0 {
+            if status == .error {
+                converter.reset()
+                return
+            }
+
+            if error == nil, let dataPtr = pcmBuffer.int16ChannelData?[0], pcmBuffer.frameLength > 0 {
                 let byteCount = Int(pcmBuffer.frameLength) * 2
                 let data = Data(bytes: dataPtr, count: byteCount)
                 self.sendJSON(["type": "audio", "data": data.base64EncodedString()])
@@ -255,6 +328,7 @@ final class AllenLiveClient: NSObject, ObservableObject, URLSessionWebSocketDele
         }
         audioTapInstalled = true
 
+        audioEngine.prepare()
         try? audioEngine.start()
         playerNode.play()
     }
@@ -324,7 +398,11 @@ final class AllenLiveClient: NSObject, ObservableObject, URLSessionWebSocketDele
     }
 
     private func stopPlaybackOnly() {
+        playbackLock.lock()
+        playbackGeneration += 1
         activeBufferCount = 0
+        lastPlaybackEndedAt = CACurrentMediaTime()
+        playbackLock.unlock()
         playerNode.stop()
         playerNode.play()
         emitToWeb(["type": "speech_level", "level": 0, "speaking": false])
@@ -335,6 +413,13 @@ final class AllenLiveClient: NSObject, ObservableObject, URLSessionWebSocketDele
         guard sampleCount > 0,
               let buffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: AVAudioFrameCount(sampleCount)),
               let floatPtr = buffer.floatChannelData?[0] else { return }
+
+        if !audioEngine.isRunning {
+            try? audioEngine.start()
+        }
+        if !playerNode.isPlaying {
+            playerNode.play()
+        }
 
         buffer.frameLength = AVAudioFrameCount(sampleCount)
         var sumSq: Float = 0
@@ -349,14 +434,27 @@ final class AllenLiveClient: NSObject, ObservableObject, URLSessionWebSocketDele
 
         let rms = sqrt(sumSq / Float(sampleCount))
         let level = min(1.0, Double(rms * 3.8))
+        playbackLock.lock()
+        let generation = playbackGeneration
         activeBufferCount += 1
+        playbackLock.unlock()
         emitToWeb(["type": "speech_level", "level": level, "speaking": true])
 
         playerNode.scheduleBuffer(buffer) { [weak self] in
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.playbackLock.lock()
+                guard self.playbackGeneration == generation else {
+                    self.playbackLock.unlock()
+                    return
+                }
                 self.activeBufferCount = max(0, self.activeBufferCount - 1)
-                if self.activeBufferCount == 0 {
+                let finished = self.activeBufferCount == 0
+                if finished {
+                    self.lastPlaybackEndedAt = CACurrentMediaTime()
+                }
+                self.playbackLock.unlock()
+                if finished {
                     self.emitToWeb(["type": "speech_level", "level": 0, "speaking": false])
                 }
             }
